@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+from typing import Any
+
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -11,7 +16,7 @@ from keyboards.admin_kb import (
     admin_plans_list_kb,
 )
 from keyboards.callbacks import AdmNavCB, AdmPlanCB
-from keyboards.user_kb import cancel_kb
+from keyboards.user_kb import cancel_kb, new_plan_broadcast_kb
 from utils.helpers import (
     esc,
     format_inr,
@@ -26,7 +31,11 @@ from utils.helpers import (
 from utils.logger import TelegramAuditLogger
 from utils.states import AdminAddPlanFSM, AdminEditPlanFSM
 
+log = logging.getLogger("selling_bot.admin_plans")
 admin_plans_router = Router(name="admin_plans")
+
+# Keep strong references to background broadcast tasks so GC cannot cancel them mid-send
+_bg_tasks: set[asyncio.Task[None]] = set()
 
 EDIT_FIELD_MAP = {
     "en": ("name", "Plan Name"),
@@ -36,6 +45,122 @@ EDIT_FIELD_MAP = {
     "es": ("price_stars", "Price in Telegram Stars (whole integer, e.g. 250)"),
     "el": ("channel_link", "Stored Channel / Invite Link (https://t.me/...)"),
 }
+
+
+def _build_new_plan_broadcast_caption(plan: dict[str, Any]) -> str:
+    """Build an HTML-safe announcement caption for a newly added plan."""
+    name = esc(truncate_text(plan["name"], 120))
+    desc_raw = (plan.get("description") or "").strip()
+    lines = [
+        "🆕 <b>NEW PLAN AVAILABLE!</b>",
+        "",
+        f"📦 <b>{name}</b>",
+    ]
+    if desc_raw:
+        lines.append("")
+        lines.append(esc(truncate_text(desc_raw, 480)))
+    lines.extend([
+        "",
+        "━━━━━━━━━━━━━━━━",
+        f"🇮🇳 <b>UPI Price:</b> <code>{esc(format_inr(plan['price_inr']))}</code>",
+        f"⭐ <b>Telegram Stars:</b> <code>{esc(format_stars(plan['price_stars']))}</code>",
+    ])
+    return "\n".join(lines)
+
+
+async def _broadcast_new_plan(
+    bot: Bot,
+    db: Database,
+    audit_logger: TelegramAuditLogger,
+    plan: dict[str, Any],
+    *,
+    notify_chat_id: int,
+    admin_id: int,
+    admin_name: str,
+) -> None:
+    """Send a newly created plan to all non-banned users with gentle rate limiting."""
+    user_ids = await db.list_all_user_ids(exclude_banned=True)
+    if not user_ids:
+        try:
+            await bot.send_message(
+                chat_id=notify_chat_id,
+                text="📢 <b>New Plan Broadcast:</b> No active users to notify yet.",
+            )
+        except Exception:
+            pass
+        return
+
+    caption = _build_new_plan_broadcast_caption(plan)
+    kb = new_plan_broadcast_kb(int(plan["id"]))
+    photo_id = str(plan["photo_file_id"])
+
+    sent = 0
+    failed = 0
+    for uid in user_ids:
+        delivered = False
+        for attempt in range(2):
+            try:
+                await bot.send_photo(
+                    chat_id=uid,
+                    photo=photo_id,
+                    caption=caption,
+                    reply_markup=kb,
+                )
+                delivered = True
+                break
+            except TelegramRetryAfter as e:
+                if attempt == 0:
+                    await asyncio.sleep(float(e.retry_after) + 0.5)
+                    continue
+                break
+            except TelegramBadRequest as exc:
+                # Fallback to text message if photo delivery fails (e.g., caption/media issue)
+                log.warning("New-plan photo broadcast failed for %s (%s); trying text.", uid, exc)
+                try:
+                    await bot.send_message(
+                        chat_id=uid,
+                        text=caption,
+                        reply_markup=kb,
+                        disable_web_page_preview=True,
+                    )
+                    delivered = True
+                except Exception:
+                    pass
+                break
+            except TelegramForbiddenError:
+                break
+            except Exception as exc:
+                log.warning("New-plan broadcast error for %s: %s", uid, exc)
+                break
+
+        if delivered:
+            sent += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.05)  # ~20 msg/sec gentle rate limit
+
+    try:
+        await bot.send_message(
+            chat_id=notify_chat_id,
+            text=(
+                f"📢 <b>New Plan Broadcast Complete</b>\n"
+                f"📦 <b>Plan:</b> {esc(truncate_text(plan['name'], 80))}\n\n"
+                f"• Sent: <b>{sent}</b>\n"
+                f"• Failed / Blocked: <b>{failed}</b>\n"
+                f"• Total Users: <b>{len(user_ids)}</b>"
+            ),
+        )
+    except Exception as exc:
+        log.warning("Could not send broadcast summary to admin %s: %s", notify_chat_id, exc)
+
+    await audit_logger.log_admin_action(
+        bot,
+        db,
+        admin_id,
+        admin_name,
+        "PLAN_BROADCAST_SENT",
+        f"plan_id={plan['id']} name={plan['name']} sent={sent} failed={failed} total={len(user_ids)}",
+    )
 
 
 async def _show_plans_list(message: Message, db: Database) -> None:
@@ -161,7 +286,7 @@ async def cb_plan_delete_confirm(
 
 
 # ---------------------------------------------------------------------------
-# Add Plan Wizard FSM
+# Add Plan Wizard FSM (+ Automatic Broadcast to All Active Users)
 # ---------------------------------------------------------------------------
 
 @admin_plans_router.callback_query(AdmPlanCB.filter(F.action == "add"))
@@ -274,14 +399,37 @@ async def add_plan_link(
         channel_link=link,
         is_active=True,
     )
+    admin_id = message.from_user.id if message.from_user else 0
+    admin_name = message.from_user.full_name if message.from_user else "Admin"
+
     if message.from_user:
         await audit_logger.log_admin_action(
-            bot, db, message.from_user.id, message.from_user.full_name,
+            bot, db, admin_id, admin_name,
             "PLAN_CREATED",
             f"plan_id={plan_id} name={data['name']} inr={data['price_inr']} stars={data['price_stars']}",
         )
-    await message.answer(f"✅ <b>Plan Created!</b> (ID: <code>{plan_id}</code>){warn}")
+
+    plan = await db.get_plan(plan_id)
+    await message.answer(
+        f"✅ <b>Plan Created!</b> (ID: <code>{plan_id}</code>){warn}\n"
+        f"📢 <i>Auto-broadcast to all active users started in the background…</i>"
+    )
     await _show_plan_detail(message, db, plan_id, edit=False)
+
+    if plan is not None:
+        task = asyncio.create_task(
+            _broadcast_new_plan(
+                bot,
+                db,
+                audit_logger,
+                plan,
+                notify_chat_id=message.chat.id,
+                admin_id=admin_id,
+                admin_name=admin_name,
+            )
+        )
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
 
 
 # ---------------------------------------------------------------------------

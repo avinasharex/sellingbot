@@ -6,7 +6,11 @@ class NavCB(CallbackData, prefix="nv"):
 
 
 class PlanViewCB(CallbackData, prefix="pv"):
-    index: int
+    index: int  # kept for backward compatibility with older messages
+
+
+class PlanOpenCB(CallbackData, prefix="po"):
+    plan_id: int
 
 
 class BuyCB(CallbackData, prefix="by"):
@@ -44,7 +48,7 @@ class AdmOrdCB(CallbackData, prefix="ao"):
 
 
 class AdmSetCB(CallbackData, prefix="as"):
-    field: str  # wlc | hlp | sup | uid | unm | uqr | qrdel | uin | sun | srl | sin | log | logclr
+    field: str  # wlc | hlp | sup | uid | unm | uqr | qrdel | uin | sun | srl | sin | log | logclr | plg | plgclr | plgurl | plgmod
 
 
 class AdmUsrCB(CallbackData, prefix="au"):

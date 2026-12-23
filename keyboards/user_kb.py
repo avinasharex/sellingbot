@@ -5,7 +5,7 @@ from typing import Any, Optional
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from keyboards.callbacks import BuyCB, ForceSubCB, MyOrderCB, NavCB, PayCB, PlanViewCB
+from keyboards.callbacks import BuyCB, ForceSubCB, MyOrderCB, NavCB, PayCB, PlanOpenCB
 from utils.helpers import format_inr, format_stars, is_safe_tg_url, truncate_text
 
 
@@ -34,7 +34,22 @@ def force_sub_kb(missing_channels: list[dict[str, Any]]) -> InlineKeyboardMarkup
     return kb.as_markup()
 
 
-def plan_browser_kb(plan: dict[str, Any], index: int, total: int) -> InlineKeyboardMarkup:
+def plans_list_kb(plans: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    """Vertical inline keyboard showing only each plan's name (one plan per row)."""
+    kb = InlineKeyboardBuilder()
+    for p in plans:
+        kb.row(
+            InlineKeyboardButton(
+                text=truncate_text(p["name"], 60),
+                callback_data=PlanOpenCB(plan_id=int(p["id"])).pack(),
+            )
+        )
+    kb.row(InlineKeyboardButton(text="🏠 Main Menu", callback_data=NavCB(action="home").pack()))
+    return kb.as_markup()
+
+
+def plan_detail_kb(plan: dict[str, Any]) -> InlineKeyboardMarkup:
+    """Full plan view keyboard with payment buttons and Back to vertical list."""
     kb = InlineKeyboardBuilder()
     pid = int(plan["id"])
     kb.row(
@@ -47,15 +62,22 @@ def plan_browser_kb(plan: dict[str, Any], index: int, total: int) -> InlineKeybo
             callback_data=BuyCB(plan_id=pid, method="s").pack(),
         ),
     )
-    if total > 1:
-        prev_idx = (index - 1) % total
-        next_idx = (index + 1) % total
-        kb.row(
-            InlineKeyboardButton(text="⬅️ Back", callback_data=PlanViewCB(index=prev_idx).pack()),
-            InlineKeyboardButton(text=f"{index + 1} / {total}", callback_data=NavCB(action="noop").pack()),
-            InlineKeyboardButton(text="Next ➡️", callback_data=PlanViewCB(index=next_idx).pack()),
+    kb.row(
+        InlineKeyboardButton(text="⬅️ All Plans", callback_data=NavCB(action="plans").pack()),
+        InlineKeyboardButton(text="🏠 Main Menu", callback_data=NavCB(action="home").pack()),
+    )
+    return kb.as_markup()
+
+
+def new_plan_broadcast_kb(plan_id: int) -> InlineKeyboardMarkup:
+    """Single CTA button attached to auto-broadcast messages for new plans."""
+    kb = InlineKeyboardBuilder()
+    kb.row(
+        InlineKeyboardButton(
+            text="📦 View Full Plan",
+            callback_data=PlanOpenCB(plan_id=int(plan_id)).pack(),
         )
-    kb.row(InlineKeyboardButton(text="🏠 Main Menu", callback_data=NavCB(action="home").pack()))
+    )
     return kb.as_markup()
 
 
